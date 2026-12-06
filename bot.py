@@ -26,7 +26,7 @@ bot.py — живой сигнальный бот стратегии «Токи�
 Только стандартная библиотека Python.
 """
 
-import json, os, sys, time, random, urllib.request, urllib.parse
+import json, os, sys, time, random, traceback, urllib.request, urllib.parse
 from datetime import datetime, timezone, timedelta
 
 try:
@@ -120,22 +120,57 @@ def klines(interval, start_ms, end_ms, proxies, limit=1500):
 
 
 # ============================ Telegram ============================
+BTN = "Что сейчас по индикатору?"
+KEYBOARD = json.dumps({"keyboard": [[{"text": BTN}]], "resize_keyboard": True, "is_persistent": True},
+                      ensure_ascii=False)
+
+
+def tg_call(token, method, params, timeout=20):
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = urllib.parse.urlencode(params).encode()
+    with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+
 def tg_send(token, chat, text):
+    """Отправить сообщение (с кнопкой под клавиатурой). True — если Telegram принял."""
     if not token or not chat:
         print("  (TG_TOKEN/TG_CHAT не заданы — сообщение не отправлено)")
         return False
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
     for chunk in [text[i:i + 3900] for i in range(0, len(text), 3900)]:
-        data = urllib.parse.urlencode({"chat_id": chat, "text": chunk, "parse_mode": "HTML",
-                                       "disable_web_page_preview": "true"}).encode()
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, data=data), timeout=20) as r:
-                if r.status != 200:
-                    return False
+            r = tg_call(token, "sendMessage", {"chat_id": chat, "text": chunk, "parse_mode": "HTML",
+                                               "disable_web_page_preview": "true", "reply_markup": KEYBOARD})
+            if not r.get("ok"):
+                return False
         except Exception as e:
             print("  ошибка Telegram:", getattr(e, "code", ""), e)
             return False
     return True
+
+
+def tg_requests(token, chat, st):
+    """Забирает новые сообщения боту. Возвращает (нужен_статус, был_/start)."""
+    if not token:
+        return False, False
+    try:
+        r = tg_call(token, "getUpdates", {"offset": st.get("tg_offset", 0), "timeout": 0,
+                                          "allowed_updates": '["message"]'})
+    except Exception as e:
+        print("  getUpdates не удался:", e)
+        return False, False
+    want = start = False
+    for u in r.get("result", []):
+        st["tg_offset"] = u["update_id"] + 1
+        m = u.get("message") or {}
+        if str(m.get("chat", {}).get("id")) != str(chat):      # чужие чаты игнорируем
+            continue
+        t = (m.get("text") or "").strip()
+        if t.startswith("/start"):
+            start = True
+        if t == BTN or t.startswith("/status") or t.startswith("/start"):
+            want = True
+    return want, start
 
 
 # ============================ HTF D1 (копия compute_htf из tokyo_backtest.py) ============================
@@ -177,9 +212,16 @@ def bos_word(b): return {1: "вверх ⬆️", -1: "вниз ⬇️"}.get(b, "
 
 
 # ============================ разбор сегодняшнего дня ============================
-def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
-    """h1/m5 — только ЗАКРЫТЫЕ свечи сегодняшнего дня. Возвращает список (ключ, текст)."""
+def add_final(ev, info, item):
+    """Итоговое событие сделки (TP/SL/23:00) — и в список, и в состояние дня."""
+    ev.append(item); info["final"] = item[1]
+
+
+def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None):
+    """h1/m5 — только ЗАКРЫТЫЕ свечи сегодняшнего дня. Возвращает список (ключ, текст).
+    В info складывается текущее состояние дня (для кнопки «Что сейчас по индикатору?»)."""
     ev = []
+    info = {} if info is None else info
     tk_s, tk_e = cfg["tokyo"]; ln_s, ln_e = cfg["london"]
     hr = lambda ms: msk(ms).hour
     t_london_end = day0_ms + ln_e * H
@@ -187,9 +229,12 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
 
     # --- 1. Уровни Токио (7 часовых свечей 03:00..09:00) ---
     tok = [b for b in h1 if tk_s <= hr(b["t"]) < tk_e]
+    if tok:
+        info.update(tok_n=len(tok), tok_hi=max(b["h"] for b in tok), tok_lo=min(b["l"] for b in tok))
     if len(tok) < tk_e - tk_s:
         return ev
     ATH = max(b["h"] for b in tok); ATL = min(b["l"] for b in tok)
+    info.update(ATH=ATH, ATL=ATL)
     ex_today = htf.get(utcdate(day0_ms + 12 * H)) or {}
     ev.append(("levels",
                f"🗼 <b>Уровни Токио</b> (03:00–10:00)\n"
@@ -210,8 +255,10 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
             break
     if br is None:
         if now_ms >= t_london_end:
+            info["rest"] = True
             ev.append(("rest", "😴 <b>Перекрытия не было</b> до 15:00 — сегодня отдыхаем, сделки нет."))
         return ev
+    info.update(mode=mode, br_t=br["t"])
     if mode == "long":
         ev.append(("breach",
                    f"⬇️ <b>Перекрытие ВНИЗ</b> в {hhmm(br['t'])}–{hhmm(br['t'] + M5)}\n"
@@ -268,6 +315,7 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
                 bars = vb if vConf else hb
                 why.append(f"нет синхронного D1-свинга за {cfg['htfSwingLookback']} дн. "
                            f"(последний: {'нет' if bars is None else str(bars) + ' дн. назад'})")
+            info["blocked"] = True
             ev.append(("blocked",
                        f"🚫 <b>Свинг {side} отсеян фильтром</b>\n{conf_t}\n"
                        f"Причина: {'; '.join(why)}.\nСегодня сделки не будет."))
@@ -280,6 +328,7 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
         else:
             E = l2; SL = l2 + slD; TP = l2 - tpD
         order = {"long": vConf, "E": E, "SL": SL, "TP": TP, "t": b["t"] + H, "risk": slD}
+        info["order"] = order
         kind = "BUY LIMIT" if vConf else "SELL LIMIT"
         ev.append(("order",
                    f"📌 <b>СИГНАЛ: {kind}</b> — свинг {side}\n{conf_t}\n\n"
@@ -292,6 +341,7 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
 
     if order is None:
         if now_ms >= t_london_end:
+            info["noswing"] = True
             ev.append(("noswing", "🤷 <b>Подтверждённого свинга не было</b> в окне London — сегодня сделки нет."))
         return ev
 
@@ -306,27 +356,123 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG):
         last_close = s["c"]
         if not filled and ((L_ and s["l"] <= E) or (not L_ and s["h"] >= E)):
             filled = True
+            info.update(filled=True, fill_t=s["t"])
             ev.append(("fill", f"✅ <b>Лимитка исполнилась</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(E)}.\n"
                                f"Стоп {px(SL)} · Тейк {px(TP)}"))
         if filled:
             slH = s["l"] <= SL if L_ else s["h"] >= SL
             tpH = s["h"] >= TP if L_ else s["l"] <= TP
             if slH:
-                ev.append(("result", f"🛑 <b>СТОП</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(SL)}. Итог: <b>−1.00R</b>"))
+                add_final(ev, info, ("result", f"🛑 <b>СТОП</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(SL)}. Итог: <b>−1.00R</b>"))
                 return ev
             if tpH:
                 r = cfg["tpPct"] / cfg["slPct"]
-                ev.append(("result", f"🎯 <b>ТЕЙК</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(TP)}. Итог: <b>+{r:.2f}R</b>"))
+                add_final(ev, info, ("result", f"🎯 <b>ТЕЙК</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(TP)}. Итог: <b>+{r:.2f}R</b>"))
                 return ev
     if now_ms >= t_deadline:
         if filled and last_close is not None:
             pnl = (last_close - E) if L_ else (E - last_close)
             r = pnl / order["risk"] if order["risk"] else 0
-            ev.append(("close23", f"⏰ <b>23:00 — позиция закрыта по рынку</b> ~{px(last_close)}.\n"
+            add_final(ev, info, ("close23", f"⏰ <b>23:00 — позиция закрыта по рынку</b> ~{px(last_close)}.\n"
                                   f"Итог: <b>{r:+.2f}R</b> ({'+' if pnl >= 0 else '−'}{px(abs(pnl))} пунктов)"))
         else:
-            ev.append(("cancel", "⏰ <b>23:00 — лимитка не исполнилась</b>, ордер отменён. Сделки не было."))
+            add_final(ev, info, ("cancel", "⏰ <b>23:00 — лимитка не исполнилась</b>, ордер отменён. Сделки не было."))
     return ev
+
+
+# ============================ «Что сейчас по индикатору?» ============================
+def pct(d, base): return f"{d / base * 100:+.2f}%"
+
+
+def status_text(info, now_ms, day0_ms, price):
+    now = msk(now_ms); h = now.hour
+    L = [f"🕒 <b>{now:%d.%m %H:%M} МСК</b>", f"💵 BTC сейчас: <b>{px(price)}</b>", ""]
+    if h < 3:
+        L.append("🌙 Ночь. Сессия Токио начнётся в 03:00, уровни будут в 10:00.")
+        return "\n".join(L)
+    if "ATH" not in info:
+        if "tok_n" in info:
+            L.append(f"🗼 <b>Идёт сессия Токио</b> ({info['tok_n']} из 7 часовых свечей закрыто)\n"
+                     f"Пока хай окна: {px(info['tok_hi'])}\nПока лой окна: {px(info['tok_lo'])}")
+        else:
+            L.append("🗼 <b>Идёт сессия Токио</b>, первая часовая свеча ещё не закрылась.")
+        L.append("\n⏳ Ждём: закрытия Токио в 10:00 — тогда зафиксируются ATH/ATL.")
+        return "\n".join(L)
+
+    ATH, ATL = info["ATH"], info["ATL"]
+    L.append(f"🗼 Токио: ATH <b>{px(ATH)}</b> · ATL <b>{px(ATL)}</b>")
+    mode = info.get("mode")
+    if not mode:
+        if info.get("rest"):
+            L.append("\n😴 Перекрытия не было — сегодня отдыхаем, сделки нет.")
+        else:
+            L.append("Перекрытия пока нет.")
+            L.append(f"До ATH: {px(ATH - price)} ({pct(ATH - price, price)}) · "
+                     f"до ATL: {px(price - ATL)} ({pct(ATL - price, price)})")
+            L.append("\n⏳ Ждём: перекрытие Токио (окно до 15:00).")
+        return "\n".join(L)
+
+    L.append(f"{'⬇️ Перекрытие ВНИЗ' if mode == 'long' else '⬆️ Перекрытие ВВЕРХ'} в {hhmm(info['br_t'])} → "
+             f"режим <b>{'LONG' if mode == 'long' else 'SHORT'}</b>")
+    o = info.get("order")
+    if info.get("blocked"):
+        L.append("\n🚫 Свинг был, но его отсеял HTF-фильтр — сегодня сделки нет.")
+        return "\n".join(L)
+    if o is None:
+        if info.get("noswing"):
+            L.append("\n🤷 Подтверждённого свинга в окне London не было — сегодня сделки нет.")
+        else:
+            nxt = msk((now_ms // H + 1) * H)
+            L.append(f"\n⏳ Ждём: подтверждённый {'лонговый свинг (галочка V)' if mode == 'long' else 'шортовый свинг (домик Λ)'} "
+                     f"на H1. Ближайшая проверка — закрытие часа в {nxt:%H:%M}. Свинг засчитывается до 15:00.")
+        return "\n".join(L)
+
+    E, SL, TP, lg, risk = o["E"], o["SL"], o["TP"], o["long"], o["risk"]
+    L.append(f"📌 Лимитка {'BUY' if lg else 'SELL'}: вход <b>{px(E)}</b> · стоп {px(SL)} · тейк {px(TP)}")
+    if info.get("final"):
+        L.append("\n🏁 Сделка дня завершена:\n" + info["final"])
+        return "\n".join(L)
+    if not info.get("filled"):
+        if now_ms >= day0_ms + CFG["deadlineHour"] * H:
+            L.append("\n⏰ 23:00 прошло — лимитка не исполнилась, ордер отменён.")
+        else:
+            d = (price - E) if lg else (E - price)
+            L.append(f"\n⏳ Ждём: исполнения лимитки. До входа {px(abs(d))} ({pct(abs(d), price)}), "
+                     f"цене нужно {'опуститься' if lg else 'подняться'} до {px(E)}. Ордер живёт до 23:00.")
+        return "\n".join(L)
+
+    pnl = (price - E) if lg else (E - price)
+    to_sl = (price - SL) if lg else (SL - price)
+    to_tp = (TP - price) if lg else (price - TP)
+    L.append(f"\n✅ <b>В позиции</b> с {hhmm(info['fill_t'])} по {px(E)}")
+    L.append(f"💰 Сейчас: <b>{'+' if pnl >= 0 else '−'}{px(abs(pnl))}</b> пунктов · <b>{pnl / risk:+.2f}R</b> · {pct(pnl, E)} к цене входа")
+    L.append(f"🛑 До стопа: {px(to_sl)} ({pct(to_sl, price)})")
+    L.append(f"🎯 До тейка: {px(to_tp)} ({pct(to_tp, price)})")
+    L.append("\n⏳ Ждём: тейк, стоп или закрытие по рынку в 23:00.")
+    return "\n".join(L)
+
+
+# ============================ ошибки ============================
+ERR_REPEAT_MIN = 60     # повторно напоминать о той же ошибке не чаще раза в час
+
+
+def report_error(st, token, chat, title, detail, now_ms):
+    err = st.get("err") or {}
+    if err.get("title") != title:
+        err = {"title": title, "since": now_ms, "last": 0}
+    if now_ms - err.get("last", 0) >= ERR_REPEAT_MIN * 60_000:
+        mins = (now_ms - err["since"]) // 60_000
+        text = (f"⚠️ <b>Бот Токио: сбой</b>\n<b>{title}</b>\n"
+                + (f"Длится уже ~{mins} мин.\n" if mins >= 5 else "")
+                + f"\n<code>{html_escape(detail)[:1500]}</code>\n\n"
+                  f"Бот продолжит пробовать каждые 5 минут. Напоминание — раз в {ERR_REPEAT_MIN} мин, "
+                  f"когда всё починится — пришлю «✅ работает».")
+        if tg_send(token, chat, text):
+            err["last"] = now_ms
+    st["err"] = err
+
+
+def html_escape(t): return str(t).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 # ============================ состояние ============================
@@ -346,84 +492,103 @@ def save_state(st):
 
 
 # ============================ main ============================
-def main():
-    test = "--test" in sys.argv
-    token = os.environ.get("TG_TOKEN", "").strip()
-    chat = os.environ.get("TG_CHAT", "").strip()
-    proxies = [p for p in (norm_proxy(x) for x in os.environ.get("PROXIES", "").splitlines()) if p]
-
+def run(st, token, chat, proxies, test):
     now_ms = int(time.time() * 1000)
     now = msk(now_ms)
     day0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
     print(f"Запуск {now:%Y-%m-%d %H:%M} МСК · прокси в списке: {len(proxies)}")
 
-    if now.hour < CFG["london"][0]:
-        if not test:
-            print("До 10:00 МСК — окно Токио ещё не закрыто, делать нечего.")
-            return
-        # тест ночью/утром: разбираем ВЧЕРАШНИЙ полный день
-        day0 = day0 - timedelta(days=1)
+    want_status, started = tg_requests(token, chat, st)
+    if started:
+        tg_send(token, chat, "👋 Бот стратегии Токио на связи.\nСигналы приходят сами (10:00–23:00 МСК), "
+                             f"а кнопка «{BTN}» внизу покажет, что происходит прямо сейчас.")
+    want_strategy = now.hour >= CFG["london"][0] or test
+    if test and now.hour < CFG["london"][0]:
+        day0 = day0 - timedelta(days=1)                            # тест утром/ночью — вчерашний день целиком
         now_ms = int(day0.timestamp() * 1000) + 24 * H - 1
         now = msk(now_ms)
         print(f"Тест до 10:00 — показываю вчерашний день {day0:%d.%m} целиком.")
+    if not (want_status or want_strategy):
+        print("До 10:00 МСК и кнопку не нажимали — делать нечего.")
+        return
     day0_ms = int(day0.timestamp() * 1000)
     day_key = day0.strftime("%Y-%m-%d")
-
-    st = load_state()
     sent = st.setdefault("sent", {}).setdefault(day_key, [])
 
-    try:
-        daily = klines("1d", now_ms - 400 * D1, now_ms, proxies)
-        h1 = klines("1h", day0_ms + CFG["tokyo"][0] * H, now_ms, proxies)
-        m5 = klines("5m", day0_ms + CFG["london"][0] * H, now_ms, proxies)
-    except RuntimeError as e:
-        print("ОШИБКА:", e)
-        if "proxyfail" not in sent and not test:
-            if tg_send(token, chat, "⚠️ <b>Бот Токио: ни один прокси не ответил</b>\n"
-                                    "Данные Binance не получены. Бот продолжит пробовать каждые 5 минут.\n"
-                                    f"<code>{e}</code>"):
-                sent.append("proxyfail"); save_state(st)
-        sys.exit(1)
-    except ValueError as e:
-        print("ОШИБКА ЗАПРОСА:", e)
-        sys.exit(1)
-
-    daily = [d for d in daily if d["t"] + D1 <= now_ms]           # только закрытые
+    real_now = int(time.time() * 1000)
+    daily = klines("1d", real_now - 400 * D1, real_now, proxies)
+    t_h1, t_m5 = day0_ms + CFG["tokyo"][0] * H, day0_ms + CFG["london"][0] * H
+    h1 = klines("1h", t_h1, now_ms, proxies) if now_ms > t_h1 else []
+    m5 = klines("5m", t_m5, now_ms, proxies) if now_ms > t_m5 else []
+    daily = [d for d in daily if d["t"] + D1 <= real_now]
     h1 = [b for b in h1 if b["t"] + H <= now_ms and b["t"] >= day0_ms]
     m5 = [s for s in m5 if s["t"] + M5 <= now_ms and s["t"] >= day0_ms]
+    if not daily:
+        raise ValueError("Binance вернул пустой список дневных свечей")
+    if now.hour >= CFG["london"][0] and len([b for b in h1 if 3 <= msk(b["t"]).hour < 10]) < 7:
+        raise ValueError(f"Binance вернул неполные данные: свечей Токио {len(h1)} из 7 после 10:00")
     htf = compute_htf(daily, CFG)
 
-    events = evaluate(h1, m5, htf, now_ms, day0_ms)
+    info = {}
+    events = evaluate(h1, m5, htf, now_ms, day0_ms, info=info)
     new = [(k, t) for k, t in events if k not in sent]
-
     print(f"Событий за день: {len(events)}, новых: {len(new)}")
-    for k, t in events:
-        print(f"  [{'НОВОЕ' if (k, t) in new else 'было'}] {k}")
 
     if test:
-        lines = [f"🧪 <b>Тест бота Токио</b> — {now:%d.%m %H:%M} МСК",
-                 f"Прокси в списке: {len(proxies)} · данные Binance получены ✅",
-                 f"Свечей: D1 {len(daily)}, H1 {len(h1)}, 5m {len(m5)}", ""]
+        lines = [f"🧪 <b>Тест бота Токио</b> — разбор {day0:%d.%m}",
+                 f"Прокси в списке: {len(proxies)} · данные Binance получены ✅", ""]
         lines += [t for _, t in events] or ["Событий пока нет."]
-        ok = tg_send(token, chat, "\n\n".join(lines))
-        print("Тестовое сообщение в Telegram:", "отправлено ✅" if ok else "НЕ отправлено")
-        return
+        print("Тест в Telegram:", "✅" if tg_send(token, chat, "\n\n".join(lines)) else "НЕ отправлено")
+        want_status = True
 
-    if not new:
-        print("Новых событий нет.")
-        return
-
-    header = f"<b>BTCUSDT.P · {now:%d.%m}</b>"
-    text = header + "\n\n" + "\n\n".join(t for _, t in new)
-    if tg_send(token, chat, text):
+    if want_strategy and new and not test:
+        text = f"<b>BTCUSDT.P · {now:%d.%m}</b>\n\n" + "\n\n".join(t for _, t in new)
+        if not tg_send(token, chat, text):
+            raise RuntimeError("Telegram не принял сообщение с сигналом — повторю в следующий запуск")
         sent.extend(k for k, _ in new)
-        if "proxyfail" in sent:
-            sent.remove("proxyfail")                 # связь восстановилась — снова можно предупредить
-        save_state(st)
-        print("Отправлено в Telegram ✅")
-    else:
-        print("Telegram не принял сообщение — повторим в следующий запуск.")
+        print("Сигналы отправлены ✅")
+
+    if want_status:
+        tick = http_json(f"https://fapi.binance.com/fapi/v1/ticker/price?symbol={SYMBOL}", proxies)
+        real = int(time.time() * 1000)
+        price = float(tick["price"])
+        if test:
+            real = now_ms
+        tg_send(token, chat, status_text(info, real, day0_ms, price))
+        print("Ответ на кнопку отправлен ✅")
+
+
+def main():
+    test = "--test" in sys.argv
+    token = os.environ.get("TG_TOKEN", "").strip()
+    chat = os.environ.get("TG_CHAT", "").strip()
+    proxies = [p for p in (norm_proxy(x) for x in os.environ.get("PROXIES", "").splitlines()) if p]
+    st = load_state()
+    now_ms = int(time.time() * 1000)
+    try:
+        run(st, token, chat, proxies, test)
+    except Exception as e:
+        if isinstance(e, RuntimeError) and "прокси" in str(e):
+            title = "Биржа недоступна: ни один прокси не ответил"
+        elif isinstance(e, ValueError):
+            title = "Биржа вернула ошибку или неполные данные"
+        elif isinstance(e, RuntimeError) and "Telegram" in str(e):
+            title = "Не удалось отправить сигнал в Telegram"
+        else:
+            title = f"Внутренняя ошибка бота ({type(e).__name__})"
+        print("ОШИБКА:", title, "—", e)
+        traceback.print_exc()
+        if not test:
+            report_error(st, token, chat, title, e, now_ms)
+            save_state(st)
         sys.exit(1)
+    if st.get("err") and not test:
+        mins = (now_ms - st["err"]["since"]) // 60_000
+        if tg_send(token, chat, f"✅ <b>Бот Токио снова работает</b>\nСбой «{st['err']['title']}» "
+                                f"длился ~{mins} мин. Пропущенные события, если были, уже присланы выше."):
+            st.pop("err", None)
+    if not test:
+        save_state(st)
 
 
 if __name__ == "__main__":
