@@ -1,0 +1,47 @@
+name: Проверка доступа к Binance
+
+# Запускается вручную (кнопкой Run workflow) и при каждом push.
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Где находится раннер GitHub
+        run: |
+          echo "== IP и регион сервера GitHub Actions =="
+          curl -s https://ipinfo.io/json || echo "(ipinfo недоступен)"
+          echo
+
+      - name: 1) Futures API — server time
+        run: |
+          echo "== https://fapi.binance.com/fapi/v1/time =="
+          code=$(curl -s -o resp.txt -w "%{http_code}" "https://fapi.binance.com/fapi/v1/time")
+          echo "HTTP $code"
+          head -c 300 resp.txt; echo
+          if [ "$code" = "451" ]; then echo ">>> ГЕО-БЛОК (451): futures API недоступен с серверов GitHub"; fi
+          if [ "$code" = "200" ]; then echo ">>> OK: futures API доступен!"; fi
+
+      - name: 2) Futures API — klines (свечи, то что нам нужно)
+        run: |
+          echo "== /fapi/v1/klines BTCUSDT 1m =="
+          code=$(curl -s -o k.txt -w "%{http_code}" "https://fapi.binance.com/fapi/v1/klines?symbol=BTCUSDT&interval=1m&limit=2")
+          echo "HTTP $code"
+          head -c 300 k.txt; echo
+
+      - name: 3) Запасной путь — архив data.binance.vision
+        run: |
+          echo "== data.binance.vision (исторический архив, обычно доступен из США) =="
+          code=$(curl -s -o d.zip -w "%{http_code}" "https://data.binance.vision/data/futures/um/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2024-01-01.zip")
+          echo "HTTP $code"
+          ls -l d.zip 2>/dev/null || echo "(файл не скачался)"
+
+      - name: Итог
+        run: |
+          echo "Смотри выводы шагов 1–3:"
+          echo " - шаг 1/2 = 200  → строим прямой путь, прокси НЕ нужен."
+          echo " - шаг 1/2 = 451, а шаг 3 скачал zip → работаем через архив (задержка ~сутки) ИЛИ через прокси для live."
+          echo " - всё 451/ошибки → нужен прокси или мини-устройство с открытой вкладкой."
