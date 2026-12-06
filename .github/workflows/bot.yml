@@ -6,6 +6,11 @@ on:
   schedule:
     - cron: "*/5 7-20 * * *"
   workflow_dispatch:
+    inputs:
+      test:
+        description: "Тестовый режим (разбор дня + тестовое сообщение, без записи состояния)"
+        type: boolean
+        default: false
 
 # два запуска одновременно не идут
 concurrency:
@@ -31,7 +36,7 @@ jobs:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           PROXIES: ${{ secrets.PROXIES }}
-        run: python bot.py
+        run: python bot.py ${{ inputs.test && '--test' || '' }}
 
       - name: Сохранить состояние
         if: always()
