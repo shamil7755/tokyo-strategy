@@ -1,0 +1,46 @@
+name: Бот стратегии Токио
+
+# Каждые 5 минут с 07:00 до 20:55 UTC = с 10:00 до 23:55 МСК.
+# (GitHub иногда запускает с опозданием на несколько минут — бот это учитывает и догоняет.)
+on:
+  schedule:
+    - cron: "*/5 7-20 * * *"
+  workflow_dispatch:
+
+# два запуска одновременно не идут
+concurrency:
+  group: tokyo-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: write   # чтобы сохранять state.json (что уже отправлено)
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Запуск бота
+        env:
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          PROXIES: ${{ secrets.PROXIES }}
+        run: python bot.py
+
+      - name: Сохранить состояние
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain state.json)" ]; then
+            git config user.name "tokyo-bot"
+            git config user.email "tokyo-bot@users.noreply.github.com"
+            git add state.json
+            git commit -m "state $(date -u +'%F %H:%M') UTC"
+            git pull --rebase
+            git push
+          fi

@@ -3,8 +3,6 @@ name: Проверка доступа к Binance
 # Запускается вручную (кнопкой Run workflow) и при каждом push.
 on:
   workflow_dispatch:
-  push:
-    branches: [ main, master ]
 
 jobs:
   check:
