@@ -1,8 +1,12 @@
 {
  "sent": {
-  "2026-12-07": []
+  "2026-12-07": [
+   "levels",
+   "breach",
+   "order"
+  ]
  },
- "tg_offset": 20426149,
+ "tg_offset": 20426150,
  "done": [],
  "proxy_ok": "c6bac24aae50"
 }
