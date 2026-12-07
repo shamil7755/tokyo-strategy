@@ -5,13 +5,17 @@
     "levels",
     "breach",
     "order",
-    "approach"
+    "approach",
+    "fill",
+    "tp_touch"
    ],
    "312456204": [
     "levels",
     "breach",
     "order",
-    "approach"
+    "approach",
+    "fill",
+    "tp_touch"
    ]
   }
  },
