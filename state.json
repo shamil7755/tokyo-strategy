@@ -7,7 +7,8 @@
     "order",
     "approach",
     "fill",
-    "tp_touch"
+    "tp_touch",
+    "result"
    ],
    "312456204": [
     "levels",
@@ -15,11 +16,14 @@
     "order",
     "approach",
     "fill",
-    "tp_touch"
+    "tp_touch",
+    "result"
    ]
   }
  },
  "tg_offset": 20426154,
- "done": [],
+ "done": [
+  "2026-12-07"
+ ],
  "proxy_ok": "5079b7412f33"
 }
