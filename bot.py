@@ -25,6 +25,7 @@ bot.py — живой сигнальный бот стратегии «Токи�
     TG_TOKEN  — токен Telegram-бота
     TG_CHAT   — chat_id получателей через запятую (первый — владелец; всем идут сигналы и сбои,
                 кнопка отвечает тому, кто нажал)
+    TG_CHAT_EXTRA — (необязательно) дополнительные получатели, так же через запятую
     PROXIES   — список HTTP-прокси, по одному в строке. Форматы:
                   логин:пароль@host:port
                   host:port:логин:пароль
@@ -829,7 +830,7 @@ def main():
     _DEADLINE[0] = time.time() + RUN_BUDGET_S
     test = "--test" in sys.argv
     token = os.environ.get("TG_TOKEN", "").strip()
-    chats = parse_chats(os.environ.get("TG_CHAT", "")) or [""]
+    chats = parse_chats(os.environ.get("TG_CHAT", "") + "," + os.environ.get("TG_CHAT_EXTRA", "")) or [""]
     proxies = load_proxies(os.environ.get("PROXIES", ""))
     st = load_state()
     started_ms = now_ms()

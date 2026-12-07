@@ -34,6 +34,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
+          TG_CHAT_EXTRA: ${{ secrets.TG_CHAT_EXTRA }}
           PROXIES: ${{ secrets.PROXIES }}
         run: python3 bot.py ${{ inputs.test && '--test' || '' }}
 
@@ -42,6 +43,7 @@ jobs:
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
+          TG_CHAT_EXTRA: ${{ secrets.TG_CHAT_EXTRA }}
         run: |
           [ -n "$(git status --porcelain state.json)" ] || exit 0
           git config user.name "tokyo-bot"
@@ -52,7 +54,7 @@ jobs:
             if git pull -q --rebase && git push -q; then echo "состояние сохранено"; exit 0; fi
             echo "push не удался (попытка $i), повторяю..."; sleep $((i * 5))
           done
-          for c in $(echo "$TG_CHAT" | tr ',;' '  '); do
+          for c in $(echo "$TG_CHAT,$TG_CHAT_EXTRA" | tr ',;' '  '); do
             curl -s -o /dev/null "https://api.telegram.org/bot${TG_TOKEN}/sendMessage"               --data-urlencode "chat_id=${c}"               --data-urlencode "text=⚠️ Бот Токио: не удалось сохранить состояние на GitHub. Возможен повтор уже присланных сигналов."
           done
           exit 1
