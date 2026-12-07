@@ -1,7 +1,7 @@
 """
 bot.py — живой сигнальный бот стратегии «Токио» → Telegram.
 =============================================================
-Запускается GitHub Actions каждые 5 минут круглосуточно.
+Запускается GitHub Actions «дежурством»: каждые 30 секунд круглосуточно (см. bot.yml).
 Логика = индикатор tokyo_strategy.pine / tokyo_backtest.py (CONFIG «как в бэктесте»):
 Токио → перекрытие (5m) → свинг на H1 в окне London с буфером → HTF-фильтры D1
 (BOS 3/4 + синхронный свинг ≤5) → лимитка (тейк 210% / стоп 190% от H2-L2) →
@@ -677,7 +677,7 @@ def report_error(st, token, chats, title, detail, now_ms):
     if now_ms - err.get("last", 0) >= ERR_REPEAT_MIN * 60_000:
         text = (f"⚠️ <b>Бот Токио: сбой</b>\n<b>{title}</b>\nДлится уже ~{mins} мин.\n"
                 f"\n<code>{html_escape(detail)[:1500]}</code>\n\n"
-                f"Бот продолжит пробовать каждые 5 минут. Напоминание — раз в {ERR_REPEAT_MIN} мин, "
+                f"Бот продолжает пробовать каждые 30 секунд. Напоминание — раз в {ERR_REPEAT_MIN} мин, "
                 f"когда всё починится — пришлю «✅ работает».")
         if len(tg_broadcast(token, chats, text)) < len(chats):
             err["last"] = now_ms
@@ -850,7 +850,7 @@ def main():
         traceback.print_exc()
         for c in (ctx.get("want_status") or []) if not isinstance(e, TgError) else []:
             tg_send(token, c, f"⚠️ Сейчас не получается ответить: {title}.\n"
-                                 f"Бот повторит попытку через 5 минут — нажмите кнопку ещё раз чуть позже.")
+                                 f"Бот повторит попытку через минуту — нажмите кнопку ещё раз чуть позже.")
         if not test:
             report_error(st, token, chats, title, e, started_ms)
             save_state(st)

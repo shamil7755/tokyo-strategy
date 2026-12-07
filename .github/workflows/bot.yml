@@ -1,11 +1,13 @@
 name: Бот стратегии Токио
 
-# Каждые 5 минут круглосуточно: сигналы стратегии считаются с 10:00 МСК, итог дня — до 00:00,
-# а кнопку «Что сейчас по индикатору?» бот обслуживает в любое время.
-# (GitHub иногда запускает с опозданием — бот догоняет и помечает запоздавшие сообщения.)
+# GitHub почти не соблюдает расписание «каждые 5 минут» (бывают паузы по много часов).
+# Поэтому бот работает «дежурством»: один запуск крутится ~5 ч 40 мин, каждые 30 секунд
+# проверяет рынок и кнопку, а в конце сам запускает следующее дежурство.
+# Расписание оставлено как запасной вариант: если цепочка оборвётся, оно её перезапустит
+# (пока дежурство идёт, запасные запуски просто ждут в очереди и отменяются).
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       test:
@@ -20,50 +22,70 @@ concurrency:
 
 permissions:
   contents: write   # чтобы сохранять state.json (что уже отправлено)
-  actions: write    # чтобы GitHub не выключил расписание через 60 дней
+  actions: write    # чтобы запускать следующее дежурство и не дать GitHub выключить расписание
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v5
 
-      # Python 3 уже есть на машине GitHub — отдельная установка не нужна
-      - name: Запуск бота
+      - name: Тестовый запуск
+        if: inputs.test
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           TG_CHAT_EXTRA: ${{ secrets.TG_CHAT_EXTRA }}
           PROXIES: ${{ secrets.PROXIES }}
-        run: python3 bot.py ${{ inputs.test && '--test' || '' }}
+        run: python3 bot.py --test
 
-      - name: Сохранить состояние
-        if: always()
+      # Python 3 уже есть на машине GitHub — отдельная установка не нужна
+      - name: Дежурство бота (~5 ч 40 мин, шаг 30 с)
+        if: ${{ !inputs.test }}
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT: ${{ secrets.TG_CHAT }}
           TG_CHAT_EXTRA: ${{ secrets.TG_CHAT_EXTRA }}
+          PROXIES: ${{ secrets.PROXIES }}
         run: |
-          [ -n "$(git status --porcelain state.json)" ] || exit 0
           git config user.name "tokyo-bot"
           git config user.email "tokyo-bot@users.noreply.github.com"
-          git add state.json
-          git commit -q -m "state $(date -u +'%F %H:%M') UTC"
-          for i in 1 2 3 4 5; do
-            if git pull -q --rebase && git push -q; then echo "состояние сохранено"; exit 0; fi
-            echo "push не удался (попытка $i), повторяю..."; sleep $((i * 5))
+          ALERTED=0
+          save_state() {
+            [ -n "$(git status --porcelain state.json)" ] || return 0
+            git add state.json
+            git commit -q -m "state $(date -u +'%F %H:%M') UTC"
+            for i in 1 2 3; do
+              if git pull -q --rebase && git push -q; then return 0; fi
+              echo "push не удался (попытка $i), повторяю..."; sleep $((i * 5))
+            done
+            if [ "$ALERTED" = 0 ]; then
+              ALERTED=1
+              for c in $(echo "$TG_CHAT,$TG_CHAT_EXTRA" | tr ',;' '  '); do
+                curl -s -o /dev/null "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" --data-urlencode "chat_id=${c}" --data-urlencode "text=⚠️ Бот Токио: не удалось сохранить состояние на GitHub. Возможен повтор уже присланных сигналов."
+              done
+            fi
+          }
+          END=$(( $(date +%s) + 340 * 60 ))
+          while [ "$(date +%s)" -lt "$END" ]; do
+            T0=$(date +%s)
+            python3 bot.py || true
+            save_state || true
+            S=$(( 30 - ($(date +%s) - T0) ))
+            [ "$S" -gt 0 ] && sleep "$S"
           done
-          for c in $(echo "$TG_CHAT,$TG_CHAT_EXTRA" | tr ',;' '  '); do
-            curl -s -o /dev/null "https://api.telegram.org/bot${TG_TOKEN}/sendMessage"               --data-urlencode "chat_id=${c}"               --data-urlencode "text=⚠️ Бот Токио: не удалось сохранить состояние на GitHub. Возможен повтор уже присланных сигналов."
-          done
-          exit 1
+          echo "дежурство окончено"
 
-      # GitHub выключает расписание в репозитории без активности 60 дней — раз в сутки продлеваем
-      - name: Не дать GitHub выключить расписание
-        if: always() && github.event_name == 'schedule'
+      - name: Запустить следующее дежурство
+        if: ${{ !cancelled() && !inputs.test }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          [ "$(date -u +%H)" = "03" ] || exit 0
-          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/bot.yml/enable" && echo "расписание продлено" || true
+        run: gh api -X POST "repos/${{ github.repository }}/actions/workflows/bot.yml/dispatches" -f ref=main && echo "следующее дежурство запущено"
+
+      # GitHub выключает расписание в репозитории без активности 60 дней — продлеваем
+      - name: Не дать GitHub выключить расписание
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/bot.yml/enable" && echo "расписание продлено" || true
