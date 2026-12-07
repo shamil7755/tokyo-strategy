@@ -8,4 +8,4 @@
 - `.github/workflows/bot.yml` — запуск каждые 5 минут круглосуточно.
 - `state.json` — какие события уже отправлены (создаётся ботом).
 
-Секреты (Settings → Secrets and variables → Actions): `TG_TOKEN`, `TG_CHAT`, `PROXIES` (только http-прокси).
+Секреты (Settings → Secrets and variables → Actions): `TG_TOKEN`, `TG_CHAT` (chat_id через запятую — несколько получателей), `PROXIES` (только http-прокси).

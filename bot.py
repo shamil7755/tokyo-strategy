@@ -23,7 +23,8 @@ bot.py — живой сигнальный бот стратегии «Токи�
 
 Переменные окружения (секреты GitHub):
     TG_TOKEN  — токен Telegram-бота
-    TG_CHAT   — chat_id
+    TG_CHAT   — chat_id получателей через запятую (первый — владелец; всем идут сигналы и сбои,
+                кнопка отвечает тому, кто нажал)
     PROXIES   — список HTTP-прокси, по одному в строке. Форматы:
                   логин:пароль@host:port
                   host:port:логин:пароль
@@ -284,27 +285,42 @@ def tg_send(token, chat, text):
     return True
 
 
-def tg_requests(token, chat, st):
-    """Забирает новые сообщения боту. Возвращает (нужен_статус, был_/start)."""
+def parse_chats(raw):
+    out = []
+    for c in re.split(r"[,;\s]+", raw or ""):
+        if c and c not in out:
+            out.append(c)
+    return out
+
+
+def tg_broadcast(token, chats, text):
+    """Отправить всем. Возвращает список чатов, которым НЕ доставлено."""
+    return [c for c in chats if not tg_send(token, c, text)]
+
+
+def tg_requests(token, chats, st):
+    """Забирает новые сообщения боту. Возвращает (чаты, просившие статус, чаты с /start)."""
     if not token:
-        return False, False
+        return [], []
     try:
         r = tg_call(token, "getUpdates", {"offset": st.get("tg_offset", 0), "timeout": 0,
                                           "allowed_updates": '["message"]'})
     except Exception as e:
         print("  getUpdates не удался:", type(e).__name__, getattr(e, "code", ""))
-        return False, False
-    want = start = False
+        return [], []
+    want, start = [], []
     for u in r.get("result", []):
         st["tg_offset"] = u["update_id"] + 1
         m = u.get("message") or {}
-        if str(m.get("chat", {}).get("id")) != str(chat):      # чужие чаты игнорируем
+        cid = str(m.get("chat", {}).get("id"))
+        if cid not in chats:                                    # чужие чаты игнорируем
+            print("  сообщение из чата, которого нет в TG_CHAT — пропущено")
             continue
         t = (m.get("text") or "").strip()
-        if t.startswith("/start"):
-            start = True
-        if t == BTN or t.startswith("/status") or t.startswith("/start"):
-            want = True
+        if t.startswith("/start") and cid not in start:
+            start.append(cid)
+        if (t == BTN or t.startswith("/status") or t.startswith("/start")) and cid not in want:
+            want.append(cid)
     return want, start
 
 
@@ -646,7 +662,7 @@ def status_text(info, now_ms, day0_ms, price):
 
 
 # ============================ ошибки ============================
-def report_error(st, token, chat, title, detail, now_ms):
+def report_error(st, token, chats, title, detail, now_ms):
     """Сообщает о сбое, только если он длится дольше ERR_GRACE_MIN; напоминает раз в ERR_REPEAT_MIN."""
     err = st.get("err") or {}
     since = err.get("since", now_ms)
@@ -662,7 +678,7 @@ def report_error(st, token, chat, title, detail, now_ms):
                 f"\n<code>{html_escape(detail)[:1500]}</code>\n\n"
                 f"Бот продолжит пробовать каждые 5 минут. Напоминание — раз в {ERR_REPEAT_MIN} мин, "
                 f"когда всё починится — пришлю «✅ работает».")
-        if tg_send(token, chat, text):
+        if len(tg_broadcast(token, chats, text)) < len(chats):
             err["last"] = now_ms
 
 
@@ -716,7 +732,7 @@ def with_late_mark(text, t_ev, real_now):
     return text
 
 
-def run(st, token, chat, proxies, test, ctx):
+def run(st, token, chats, proxies, test, ctx):
     real_now = now_ms()
     now = msk(real_now)
     today0 = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -725,12 +741,12 @@ def run(st, token, chat, proxies, test, ctx):
     print(f"Запуск {now:%Y-%m-%d %H:%M} МСК · прокси в списке: {len(proxies)}")
 
     if test:
-        want_status, started = True, False                 # тест не трогает очередь сообщений бота
+        want_status, started = chats[:1], []               # тест — только владельцу, очередь не трогаем
     else:
-        want_status, started = tg_requests(token, chat, st)
+        want_status, started = tg_requests(token, chats, st)
     ctx["want_status"] = want_status
-    if started:
-        tg_send(token, chat, "👋 Бот стратегии Токио на связи.\nСигналы приходят сами (10:00–00:00 МСК), "
+    for c in started:
+        tg_send(token, c, "👋 Бот стратегии Токио на связи.\nСигналы приходят сами (10:00–00:00 МСК), "
                              f"а кнопка «{BTN}» внизу покажет, что происходит прямо сейчас.")
 
     sent = st.setdefault("sent", {})
@@ -766,20 +782,34 @@ def run(st, token, chat, proxies, test, ctx):
         price = info.get("price", price)
         if day0 == status_day:
             status_info = info
-        day_sent = sent.setdefault(key, [])
-        new = [(k, t, te) for k, t, te in ev if k not in day_sent]
-        print(f"{key}: событий {len(ev)}, новых {len(new)}")
+        day_sent = sent.get(key)
+        if not isinstance(day_sent, dict):                 # старый формат (список) — он был у владельца
+            day_sent = {c: list(day_sent or []) for c in chats}
+        for c in chats:                                    # новый получатель не получает уже прошедшее
+            day_sent.setdefault(c, list(day_sent.get(chats[0], [])))
+        sent[key] = day_sent
+        failed = []
+        print(f"{key}: событий {len(ev)}")
         if test:
             lines = [f"🧪 <b>Тест бота Токио</b> — разбор {day0:%d.%m}",
                      f"Прокси в списке: {len(proxies)} · данные Binance получены ✅", ""]
             lines += [t for _, t, _ in ev] or ["Событий пока нет."]
-            print("Тест в Telegram:", "✅" if tg_send(token, chat, "\n\n".join(lines)) else "НЕ отправлено")
-        elif new:
-            text = f"<b>BTCUSDT.P · {day0:%d.%m}</b>\n\n" + "\n\n".join(with_late_mark(t, te, real_now) for _, t, te in new)
-            if not tg_send(token, chat, text):
-                raise TgError(f"Telegram не принял сообщение с сигналом: {TG_LAST_ERR[0]}")
-            day_sent.extend(k for k, _, _ in new)
-            print("Сигналы отправлены ✅")
+            print("Тест в Telegram:", "✅" if tg_send(token, chats[0], "\n\n".join(lines)) else "НЕ отправлено")
+        else:
+            for n, c in enumerate(chats, 1):
+                new = [(k, t, te) for k, t, te in ev if k not in day_sent[c]]
+                if not new:
+                    continue
+                text = f"<b>BTCUSDT.P · {day0:%d.%m}</b>\n\n" + "\n\n".join(with_late_mark(t, te, real_now) for _, t, te in new)
+                if tg_send(token, c, text):
+                    day_sent[c].extend(k for k, _, _ in new)
+                    print(f"  получатель #{n}: отправлено новых событий {len(new)} ✅")
+                elif n > 1 and ("forbidden" in TG_LAST_ERR[0].lower() or "chat not found" in TG_LAST_ERR[0].lower()):
+                    print(f"  получатель #{n} ещё не нажал «Старт» или заблокировал бота — пропускаю")
+                else:
+                    failed.append(n)
+            if failed:
+                raise TgError(f"Telegram не принял сигнал для получателя #{', #'.join(map(str, failed))}: {TG_LAST_ERR[0]}")
         if not test and any(k in FINAL_KEYS for k, _, _ in ev) and key not in done:
             done.append(key)
 
@@ -789,21 +819,23 @@ def run(st, token, chat, proxies, test, ctx):
         price = price if price is not None else live_price(proxies, st)
         day0_ms = int(status_day.timestamp() * 1000)
         show_now = min(real_now, day0_ms + D1 - 1) if test else real_now
-        tg_send(token, chat, status_text(status_info, show_now, day0_ms, price))
-        print("Ответ на кнопку отправлен ✅")
+        text = status_text(status_info, show_now, day0_ms, price)
+        for c in want_status:
+            tg_send(token, c, text)
+        print(f"Ответ на кнопку отправлен ({len(want_status)}) ✅")
 
 
 def main():
     _DEADLINE[0] = time.time() + RUN_BUDGET_S
     test = "--test" in sys.argv
     token = os.environ.get("TG_TOKEN", "").strip()
-    chat = os.environ.get("TG_CHAT", "").strip()
+    chats = parse_chats(os.environ.get("TG_CHAT", "")) or [""]
     proxies = load_proxies(os.environ.get("PROXIES", ""))
     st = load_state()
     started_ms = now_ms()
     ctx = {}
     try:
-        run(st, token, chat, proxies, test, ctx)
+        run(st, token, chats, proxies, test, ctx)
     except Exception as e:
         if isinstance(e, ProxyError):
             title = "Биржа недоступна: ни один прокси не ответил"
@@ -815,19 +847,19 @@ def main():
             title = f"Внутренняя ошибка бота ({type(e).__name__})"
         print("ОШИБКА:", title, "—", e)
         traceback.print_exc()
-        if ctx.get("want_status") and not isinstance(e, TgError):
-            tg_send(token, chat, f"⚠️ Сейчас не получается ответить: {title}.\n"
+        for c in (ctx.get("want_status") or []) if not isinstance(e, TgError) else []:
+            tg_send(token, c, f"⚠️ Сейчас не получается ответить: {title}.\n"
                                  f"Бот повторит попытку через 5 минут — нажмите кнопку ещё раз чуть позже.")
         if not test:
-            report_error(st, token, chat, title, e, started_ms)
+            report_error(st, token, chats, title, e, started_ms)
             save_state(st)
         sys.exit(1)
     if st.get("err") and not test:
         err = st["err"]
         if err.get("last"):                               # о сбое сообщали — сообщаем и о починке
             mins = (started_ms - err["since"]) // 60_000
-            if tg_send(token, chat, f"✅ <b>Бот Токио снова работает</b>\nСбой «{err['title']}» "
-                                    f"длился ~{mins} мин. Пропущенные события, если были, уже присланы выше."):
+            if len(tg_broadcast(token, chats, f"✅ <b>Бот Токио снова работает</b>\nСбой «{err['title']}» "
+                                f"длился ~{mins} мин. Пропущенные события, если были, уже присланы выше.")) < len(chats):
                 st.pop("err", None)
         else:
             st.pop("err", None)                            # короткий сбой — молча забываем
