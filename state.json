@@ -23,17 +23,20 @@
   "2026-12-08": {
    "960360384": [
     "levels",
-    "breach"
+    "breach",
+    "noswing"
    ],
    "312456204": [
     "levels",
-    "breach"
+    "breach",
+    "noswing"
    ]
   }
  },
  "tg_offset": 20426154,
  "done": [
-  "2026-12-07"
+  "2026-12-07",
+  "2026-12-08"
  ],
  "proxy_ok": "5079b7412f33"
 }
