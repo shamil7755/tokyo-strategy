@@ -7,15 +7,17 @@ bot.py — живой сигнальный бот стратегии «Токи�
 (BOS 3/4 + синхронный свинг ≤5) → лимитка (тейк 210% / стоп 190% от H2-L2) →
 исполнение / TP / SL / закрытие по свече 23:00.
 
-Ведение сделки — ТОЧНО как в индикаторе (он считает по часовым свечам):
-  • исполнение, стоп и тейк проверяются по часовым свечам с 11:00 до 22:00;
-    если в одной часовой свече задеты и стоп, и тейк — засчитывается СТОП;
-    если в часе исполнения задет стоп (даже раньше исполнения) — тоже СТОП;
-  • свеча 23:00 уже не проверяется на стоп/тейк: позиция закрывается
+Ведение сделки. По решению автора от 08.12.2026 бот здесь НАМЕРЕННО отличается от индикатора
+tokyo_strategy.pine и tokyo_backtest.py (они считают по часовым свечам и пускают вход до 23:00):
+  • ВХОД — только во время сессии London (CFG["london"]): лимитка, не исполнившаяся до конца
+    London, отменяется; свинг, подтверждённый закрытием последней свечи London, сделки
+    не даёт (входить уже некогда);
+  • СТОП и ТЕЙК считаются только ПОСЛЕ входа, по 5m-свечам по порядку: в самой 5m-свече входа
+    засчитывается только стоп (до стопа цена доходит, лишь пройдя вход), тейк — начиная
+    со следующей свечи; если в одной 5m-свече задеты и стоп, и тейк — засчитывается стоп;
+  • как в индикаторе: свеча 23:00 на стоп/тейк не проверяется, позиция закрывается
     по ЗАКРЫТИЮ свечи 23:00 (то есть по цене в 00:00), как метка «ЗАКРЫТО 23:00».
-  Внутри часа бот смотрит 5m-свечи, чтобы присылать события сразу:
-  стоп — сразу (у стопа приоритет, итог часа уже не изменится), тейк — сразу
-  предупреждением, а окончательно — на закрытии часа, если стоп в этом часе не задет.
+Все времена в логике и в сообщениях берутся из CFG: при сдвиге сессий меняется только CFG.
 
 Каждый запуск заново считает день по закрытым свечам и шлёт в Telegram только НОВЫЕ
 события (что уже отправлено — хранится в state.json). Пропущенные запуски догоняются,
@@ -54,7 +56,8 @@ H, M5, D1 = 3_600_000, 300_000, 86_400_000
 
 # ---- Настройки стратегии: «как в бэктесте» (tokyo_backtest.py → CONFIG). НЕ МЕНЯТЬ без решения автора. ----
 CFG = {
-    "tokyo": (3, 10), "london": (10, 15), "deadlineHour": 23,
+    "tokyo": (3, 10), "london": (10, 15), "deadlineHour": 23,   # часы МСК
+    # London — окно и перекрытия, и свинга, и ВХОДА: лимитка может исполниться только в эту сессию.
     "breachBufPts": 0.0,                 # буфер перекрытия (пункты)
     "swingBufPct": 0.0341,               # буфер подтверждения свинга, % от цены
     "tpPct": 210.0, "slPct": 190.0,      # тейк / стоп, % от размера пивотной свечи (H2-L2)
@@ -70,7 +73,7 @@ LATE_MIN = 10            # событие старше N минут → поме
 RUN_BUDGET_S = 240       # весь запуск укладывается в 4 минуты (GitHub убивает задачу через 10)
 ERR_GRACE_MIN = 10       # о сбое сообщаем, только если он длится дольше N минут
 ERR_REPEAT_MIN = 60      # повторно напоминать о той же ошибке не чаще раза в час
-FINAL_KEYS = {"rest", "noswing", "blocked", "result", "close23", "cancel"}
+FINAL_KEYS = {"rest", "noswing", "blocked", "lateswing", "result", "close23", "cancel"}
 
 
 class ProxyError(Exception): pass      # ни один прокси не дал ответа
@@ -88,6 +91,7 @@ def utcdate(ms): return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date(
 def hhmm(ms): return msk(ms).strftime("%H:%M")
 def px(v): return f"{v:,.1f}".replace(",", " ")
 def now_ms(): return int(time.time() * 1000)
+def hh(h): return f"{h % 24:02d}:00"          # час из настроек → «15:00»
 
 
 # ============================ прокси ============================
@@ -371,17 +375,17 @@ def add_final(ev, info, item):
 
 
 def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
-    """h1 — закрытые часовые свечи дня 03:00–15:00, m5 — закрытые 5m-свечи 10:00–24:00.
+    """h1 — закрытые часовые свечи дня (Токио + London), m5 — закрытые 5m-свечи от начала London до 24:00.
     price — текущая цена (для «цена подходит к лимитке»), можно None.
     Возвращает список (ключ, текст, время_события_ms). В info — состояние дня для кнопки."""
     ev = []
     info = {} if info is None else info
-    tk_s, tk_e = cfg["tokyo"]; ln_s, ln_e = cfg["london"]
+    tk_s, tk_e = cfg["tokyo"]; ln_s, ln_e = cfg["london"]; dl = cfg["deadlineHour"]
     hr = lambda ms: msk(ms).hour
     t_london_end = day0_ms + ln_e * H
-    t_deadline = day0_ms + cfg["deadlineHour"] * H
+    t_deadline = day0_ms + dl * H
 
-    # --- 1. Уровни Токио (7 часовых свечей 03:00..09:00) ---
+    # --- 1. Уровни Токио (часовые свечи сессии Токио) ---
     tok = [b for b in h1 if tk_s <= hr(b["t"]) < tk_e]
     if tok:
         info.update(tok_n=len(tok), tok_hi=max(b["h"] for b in tok), tok_lo=min(b["l"] for b in tok))
@@ -391,11 +395,11 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
     info.update(ATH=ATH, ATL=ATL)
     ex_today = htf.get(utcdate(day0_ms + 12 * H)) or {}
     ev.append(("levels",
-               f"🗼 <b>Уровни Токио</b> (03:00–10:00)\n"
+               f"🗼 <b>Уровни Токио</b> ({hh(tk_s)}–{hh(tk_e)})\n"
                f"ATH: <b>{px(ATH)}</b>\nATL: <b>{px(ATL)}</b>\n"
                f"Диапазон: {px(ATH - ATL)}\n"
                f"Тренд D1 (BOS {cfg['htfPivotL']}/{cfg['htfPivotR']}): {bos_word(ex_today.get('bos'))}\n"
-               f"Ищем перекрытие с 10:00 до 15:00.", day0_ms + tk_e * H))
+               f"Ищем перекрытие с {hh(ln_s)} до {hh(ln_e)}.", day0_ms + tk_e * H))
 
     # --- 2. Перекрытие: первая 5m-свеча London, пробившая уровень ---
     br = None; mode = ""
@@ -410,7 +414,7 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
     if br is None:
         if now_ms >= t_london_end:
             info["rest"] = True
-            add_final(ev, info, ("rest", "😴 <b>Перекрытия не было</b> до 15:00 — сегодня отдыхаем, сделки нет.",
+            add_final(ev, info, ("rest", f"😴 <b>Перекрытия не было</b> до {hh(ln_e)} — сегодня отдыхаем, сделки нет.",
                                  t_london_end))
         return ev
     info.update(mode=mode, br_t=br["t"])
@@ -478,13 +482,22 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
                                  f"Причина: {'; '.join(why)}.\nСегодня сделки не будет.", b["t"] + H))
             return ev
 
+        t_order = b["t"] + H                       # лимитка появляется на закрытии подтверждающей свечи
+        if t_order >= t_london_end:                # ...а это уже конец London: войти в сессию не успеть
+            info["lateswing"] = True
+            add_final(ev, info, ("lateswing",
+                                 f"🤷 <b>Свинг {side} подтвердился только к концу London</b>\n{conf_t}\n"
+                                 f"Входить можно только во время сессии London (до {hh(ln_e)}), а она уже "
+                                 f"закончилась — лимитку не ставим. Сегодня сделки нет.", t_order))
+            return ev
+
         h2, l2 = pv["h"], pv["l"]; rng = h2 - l2
         slD = rng * cfg["slPct"] / 100; tpD = rng * cfg["tpPct"] / 100
         if vConf:
             E = h2; SL = h2 - slD; TP = h2 + tpD
         else:
             E = l2; SL = l2 + slD; TP = l2 - tpD
-        order = {"long": vConf, "E": E, "SL": SL, "TP": TP, "t": b["t"] + H, "risk": slD, "rng": rng}
+        order = {"long": vConf, "E": E, "SL": SL, "TP": TP, "t": t_order, "risk": slD, "rng": rng}
         info["order"] = order
         kind = "BUY LIMIT" if vConf else "SELL LIMIT"
         ev.append(("order",
@@ -493,7 +506,9 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
                    f"Стоп: <b>{px(SL)}</b>  (−{px(slD)})\n"
                    f"Тейк: <b>{px(TP)}</b>  (+{px(tpD)})\n"
                    f"Размер пивотной свечи H2−L2: {px(rng)}\n"
-                   f"Ордер живёт до 23:00 МСК.", b["t"] + H))
+                   f"Вход — только во время сессии London: лимитка действует до {hh(ln_e)} МСК, "
+                   f"не исполнится — отмена.\n"
+                   f"Если исполнится — позицию ведём до {hh(dl)}.", t_order))
         break
 
     if order is None:
@@ -503,78 +518,47 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
                                  t_london_end))
         return ev
 
-    # --- 4. Жизнь ордера — по часовым свечам, как в индикаторе (5m — только чтобы сообщать раньше) ---
+    # --- 4. Жизнь ордера: вход — только в сессию London; стоп/тейк — только ПОСЛЕ входа, по 5m по порядку ---
     E, SL, TP, L_ = order["E"], order["SL"], order["TP"], order["long"]
     rr = cfg["tpPct"] / cfg["slPct"]
-    by_hour = {}
-    for s in m5:
-        by_hour.setdefault((s["t"] // H) * H, []).append(s)
     touchE = lambda s: s["l"] <= E if L_ else s["h"] >= E
     touchSL = lambda s: s["l"] <= SL if L_ else s["h"] >= SL
     touchTP = lambda s: s["h"] >= TP if L_ else s["l"] <= TP
     filled = False; closest = None
-    hour = order["t"]
-    while hour < t_deadline:
-        cs = by_hour.get(hour, [])
-        closed = hour + H <= now_ms
-        if not cs and not closed:
-            break                                          # этот час ещё не начался
+    for s in m5:
+        if s["t"] < order["t"]:
+            continue
+        if s["t"] >= t_deadline:                   # свеча дедлайна (23:00) на стоп/тейк не проверяется
+            break
+        entry_candle = False
         if not filled:
-            fc = next((s for s in cs if touchE(s)), None)
-            for s in (cs if fc is None else cs[:cs.index(fc)]):
+            if s["t"] >= t_london_end:
+                break                              # London закончился — входа уже не будет
+            if touchE(s):
+                filled = entry_candle = True
+                info.update(filled=True, fill_t=s["t"])
+                ev.append(("fill", f"✅ <b>Лимитка исполнилась</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(E)}.\n"
+                                   f"Стоп {px(SL)} · Тейк {px(TP)}\n"
+                                   f"Позицию ведём до {hh(dl)}.", s["t"] + M5))
+            else:
                 d = (s["l"] - E) if L_ else (E - s["h"])
                 closest = d if closest is None else min(closest, d)
-            if fc is not None:
-                filled = True
-                info.update(filled=True, fill_t=fc["t"])
-                ev.append(("fill", f"✅ <b>Лимитка исполнилась</b> в {hhmm(fc['t'])}–{hhmm(fc['t'] + M5)} по {px(E)}.\n"
-                                   f"Стоп {px(SL)} · Тейк {px(TP)}", fc["t"] + M5))
         if filled:
-            slc = next((s for s in cs if touchSL(s)), None)
-            tpc = next((s for s in cs if touchTP(s)), None)
-            if slc is not None:                        # у стопа приоритет — итог часа уже не изменится
-                note = ""
-                if tpc is not None:
-                    note = "\nТейк в этом часе тоже был задет, но по правилам индикатора в одной часовой свече приоритет у стопа."
-                elif slc["t"] < info["fill_t"]:
-                    note = "\nПо правилам индикатора исполнение и стоп в одной часовой свече = стоп."
-                add_final(ev, info, ("result", f"🛑 <b>СТОП</b> в {hhmm(slc['t'])}–{hhmm(slc['t'] + M5)} по {px(SL)}. "
-                                               f"Итог: <b>−1.00R</b>{note}", slc["t"] + M5))
+            if touchSL(s):                         # в одной свече со входом или с тейком — приоритет у стопа
+                add_final(ev, info, ("result", f"🛑 <b>СТОП</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(SL)}. "
+                                               f"Итог: <b>−1.00R</b>", s["t"] + M5))
                 return ev
-            if tpc is not None:
-                if closed:
-                    add_final(ev, info, ("result", f"🎯 <b>ТЕЙК</b> по {px(TP)} (задет в {hhmm(tpc['t'])}–{hhmm(tpc['t'] + M5)}, "
-                                                   f"часовая свеча закрылась без стопа). Итог: <b>+{rr:.2f}R</b>", hour + H))
-                    return ev
-                info["tp_touch"] = tpc["t"]; info["tp_hour_end"] = hour + H
-                ev.append(("tp_touch", f"🎯 <b>Цена дошла до тейка</b> {px(TP)} в {hhmm(tpc['t'])}–{hhmm(tpc['t'] + M5)}.\n"
-                                       f"По правилам индикатора тейк засчитается на закрытии часа в {hhmm(hour + H)}, "
-                                       f"если до этого в этом же часе не будет задет стоп {px(SL)}.", tpc["t"] + M5))
+            if touchTP(s) and not entry_candle:    # тейк — только по свечам ПОСЛЕ свечи входа
+                add_final(ev, info, ("result", f"🎯 <b>ТЕЙК</b> в {hhmm(s['t'])}–{hhmm(s['t'] + M5)} по {px(TP)}. "
+                                               f"Итог: <b>+{rr:.2f}R</b>", s["t"] + M5))
                 return ev
-        if not closed:
-            break
-        hour += H
 
-    if hour >= t_deadline:                                  # все часы до 23:00 закрыты и проверены
-        if not filled:
-            add_final(ev, info, ("cancel", "⏰ <b>23:00 — лимитка не исполнилась</b>, ордер отменён. Сделки не было.",
-                                 t_deadline))
-        else:
-            last = by_hour.get(t_deadline, [])
-            if now_ms >= t_deadline + H and len(last) == 12:
-                c = last[-1]["c"]
-                pnl = (c - E) if L_ else (E - c)
-                r = pnl / order["risk"] if order["risk"] else 0
-                add_final(ev, info, ("close23", f"⏰ <b>ЗАКРЫТО 23:00</b> — как в индикаторе, по закрытию часовой свечи 23:00 "
-                                                f"(в 00:00) ~{px(c)}.\n"
-                                                f"Итог: <b>{r:+.2f}R</b> ({'+' if pnl >= 0 else '−'}{px(abs(pnl))} пунктов)",
-                                     t_deadline + H))
-            else:
-                info["wait_close"] = True
-        return ev
-
-    # --- 5. «Цена подходит к лимитке» ---
-    if not filled and now_ms < t_deadline:
+    if not filled:
+        if now_ms >= t_london_end:
+            add_final(ev, info, ("cancel", f"⏰ <b>Сессия London закончилась ({hh(ln_e)}) — лимитка не исполнилась</b>, "
+                                           f"ордер отменён. Сделки не было.", t_london_end))
+            return ev
+        # --- 5. «Цена подходит к лимитке» ---
         dists = [d for d in (closest, ((price - E) if L_ else (E - price)) if price else None) if d is not None]
         if dists:
             d = min(dists)
@@ -585,23 +569,39 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
                 ev.append(("approach", f"👀 <b>Цена подходит к лимитке!</b>\n{where}\n"
                                        f"Вход {px(E)} · Стоп {px(SL)} · Тейк {px(TP)}\n"
                                        f"Может скоро исполниться — будьте внимательны.", now_ms))
+        return ev
+
+    # --- 6. В позиции, стоп/тейк не задеты: закрытие по свече дедлайна (как в индикаторе) ---
+    if now_ms >= t_deadline:
+        last = [s for s in m5 if t_deadline <= s["t"] < t_deadline + H]
+        if now_ms >= t_deadline + H and len(last) == 12:
+            c = last[-1]["c"]
+            pnl = (c - E) if L_ else (E - c)
+            r = pnl / order["risk"] if order["risk"] else 0
+            add_final(ev, info, ("close23", f"⏰ <b>ЗАКРЫТО {hh(dl)}</b> — по закрытию часовой свечи {hh(dl)} "
+                                            f"(в {hh(dl + 1)}) ~{px(c)}.\n"
+                                            f"Итог: <b>{r:+.2f}R</b> ({'+' if pnl >= 0 else '−'}{px(abs(pnl))} пунктов)",
+                                 t_deadline + H))
+        else:
+            info["wait_close"] = True
     return ev
 
 
 # ============================ «Что сейчас по индикатору?» ============================
 def status_text(info, now_ms, day0_ms, price):
+    tk_s, tk_e = CFG["tokyo"]; ln_e = CFG["london"][1]; dl = CFG["deadlineHour"]
     now = msk(now_ms); h = now.hour
     L = [f"🕒 <b>{now:%d.%m %H:%M} МСК</b>", f"💵 BTC сейчас: <b>{px(price)}</b>", ""]
-    if h < CFG["tokyo"][0] and now_ms - day0_ms < D1:
-        L.append("🌙 Ночь. Сессия Токио начнётся в 03:00, уровни будут в 10:00.")
+    if h < tk_s and now_ms - day0_ms < D1:
+        L.append(f"🌙 Ночь. Сессия Токио начнётся в {hh(tk_s)}, уровни будут в {hh(tk_e)}.")
         return "\n".join(L)
     if "ATH" not in info:
         if "tok_n" in info:
-            L.append(f"🗼 <b>Идёт сессия Токио</b> ({info['tok_n']} из 7 часовых свечей закрыто)\n"
+            L.append(f"🗼 <b>Идёт сессия Токио</b> ({info['tok_n']} из {tk_e - tk_s} часовых свечей закрыто)\n"
                      f"Пока хай окна: {px(info['tok_hi'])}\nПока лой окна: {px(info['tok_lo'])}")
         else:
             L.append("🗼 <b>Идёт сессия Токио</b>, первая часовая свеча ещё не закрылась.")
-        L.append("\n⏳ Ждём: закрытия Токио в 10:00 — тогда зафиксируются ATH/ATL.")
+        L.append(f"\n⏳ Ждём: закрытия Токио в {hh(tk_e)} — тогда зафиксируются ATH/ATL.")
         return "\n".join(L)
 
     ATH, ATL = info["ATH"], info["ATL"]
@@ -614,7 +614,7 @@ def status_text(info, now_ms, day0_ms, price):
             L.append("Перекрытия пока нет.")
             L.append(f"До ATH: {px(ATH - price)} ({pct(ATH - price, price)}) · "
                      f"до ATL: {px(price - ATL)} ({pct(ATL - price, price)})")
-            L.append("\n⏳ Ждём: перекрытие Токио (окно до 15:00).")
+            L.append(f"\n⏳ Ждём: перекрытие Токио (окно до {hh(ln_e)}).")
         return "\n".join(L)
 
     L.append(f"{'⬇️ Перекрытие ВНИЗ' if mode == 'long' else '⬆️ Перекрытие ВВЕРХ'} в {hhmm(info['br_t'])} → "
@@ -623,24 +623,29 @@ def status_text(info, now_ms, day0_ms, price):
     if info.get("blocked"):
         L.append("\n🚫 Свинг был, но его отсеял HTF-фильтр — сегодня сделки нет.")
         return "\n".join(L)
+    if info.get("lateswing"):
+        L.append(f"\n🤷 Свинг подтвердился только к концу London ({hh(ln_e)}) — входить уже поздно, сегодня сделки нет.")
+        return "\n".join(L)
     if o is None:
         if info.get("noswing"):
             L.append("\n🤷 Подтверждённого свинга в окне London не было — сегодня сделки нет.")
         else:
             nxt = msk((now_ms // H + 1) * H)
             L.append(f"\n⏳ Ждём: подтверждённый {'лонговый свинг (галочка V)' if mode == 'long' else 'шортовый свинг (домик Λ)'} "
-                     f"на H1. Ближайшая проверка — закрытие часа в {nxt:%H:%M}. Свинг засчитывается до 15:00.")
+                     f"на H1. Ближайшая проверка — закрытие часа в {nxt:%H:%M}. "
+                     f"Вход возможен только до конца London ({hh(ln_e)}).")
         return "\n".join(L)
 
     E, SL, TP, lg, risk = o["E"], o["SL"], o["TP"], o["long"], o["risk"]
     L.append(f"📌 Лимитка {'BUY' if lg else 'SELL'}: вход <b>{px(E)}</b> · стоп {px(SL)} · тейк {px(TP)}")
     if info.get("final"):
-        L.append("\n🏁 Сделка дня завершена:\n" + info["final"])
+        L.append("\n🏁 Итог дня:\n" + info["final"])
         return "\n".join(L)
     if not info.get("filled"):
         d = (price - E) if lg else (E - price)
         L.append(f"\n⏳ Ждём: исполнения лимитки. До входа {px(abs(d))} ({pct(abs(d), price)}), "
-                 f"цене нужно {'опуститься' if lg else 'подняться'} до {px(E)}. Ордер живёт до 23:00.")
+                 f"цене нужно {'опуститься' if lg else 'подняться'} до {px(E)}. "
+                 f"Лимитка действует до конца London ({hh(ln_e)}).")
         return "\n".join(L)
 
     pnl = (price - E) if lg else (E - price)
@@ -649,16 +654,12 @@ def status_text(info, now_ms, day0_ms, price):
     L.append(f"\n✅ <b>В позиции</b> с {hhmm(info['fill_t'])} по {px(E)}")
     L.append(f"💰 Сейчас: <b>{'+' if pnl >= 0 else '−'}{px(abs(pnl))}</b> пунктов · <b>{pnl / risk:+.2f}R</b> · {pct(pnl, E)} к цене входа")
     if info.get("wait_close"):
-        L.append("\n⏰ Стоп и тейк больше не проверяются (как в индикаторе). Позиция закрывается "
-                 "по закрытию часовой свечи 23:00 — в 00:00.")
+        L.append(f"\n⏰ Стоп и тейк больше не проверяются (как в индикаторе). Позиция закрывается "
+                 f"по закрытию часовой свечи {hh(dl)} — в {hh(dl + 1)}.")
         return "\n".join(L)
     L.append(f"🛑 До стопа: {px(to_sl)} ({pct(to_sl, price)})")
     L.append(f"🎯 До тейка: {px(to_tp)} ({pct(to_tp, price)})")
-    if info.get("tp_touch"):
-        L.append(f"\n🎯 Тейк задет в {hhmm(info['tp_touch'])} — засчитается в {hhmm(info['tp_hour_end'])}, "
-                 f"если в этом часе не будет задет стоп.")
-    else:
-        L.append("\n⏳ Ждём: тейк, стоп или закрытие по свече 23:00 (стоп/тейк — по часовым свечам, как в индикаторе).")
+    L.append(f"\n⏳ Ждём: тейк, стоп или закрытие по свече {hh(dl)}.")
     return "\n".join(L)
 
 
@@ -747,7 +748,7 @@ def run(st, token, chats, proxies, test, ctx):
         want_status, started = tg_requests(token, chats, st)
     ctx["want_status"] = want_status
     for c in started:
-        tg_send(token, c, "👋 Бот стратегии Токио на связи.\nСигналы приходят сами (10:00–00:00 МСК), "
+        tg_send(token, c, f"👋 Бот стратегии Токио на связи.\nСигналы приходят сами ({hh(CFG['london'][0])}–00:00 МСК), "
                              f"а кнопка «{BTN}» внизу покажет, что происходит прямо сейчас.")
 
     sent = st.setdefault("sent", {})
