@@ -1,0 +1,33 @@
+name: Отправить файл индикатора в Telegram
+# Разовая рассылка: файл индикатора берётся из секрета INDICATOR_GZ_B64 (в репозитории его нет)
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TG_TOKEN: ${{ secrets.TG_TOKEN }}
+      TG_CHAT: ${{ secrets.TG_CHAT }}
+      TG_CHAT_EXTRA: ${{ secrets.TG_CHAT_EXTRA }}
+      FILE_B64: ${{ secrets.INDICATOR_GZ_B64 }}
+    steps:
+      - name: Отправка
+        run: |
+          set -u
+          printf '%s' "$FILE_B64" | base64 -d | gunzip > indicator.txt
+          echo "файл: $(wc -c < indicator.txt) байт, $(wc -l < indicator.txt) строк"
+          head -c 12 indicator.txt | grep -q '//@version' || { echo "файл не похож на индикатор"; exit 1; }
+          CAP=$'📎 Индикатор «Стратегия Токио» для TradingView — настройки как у бота (вариант «почти одни тейки»).\n\nКак поставить: откройте файл → выделите всё → скопируйте → TradingView → Pine Editor → вставьте вместо старого кода → «Сохранить» → «Добавить на график». Таймфрейм графика — 1 час.'
+          n=0; bad=0
+          for c in $(printf '%s' "$TG_CHAT,$TG_CHAT_EXTRA" | tr ',;' '  '); do
+            n=$((n+1))
+            code=$(curl -sS -o resp.json -w '%{http_code}' \
+              -F "document=@indicator.txt;filename=Индикатор Токио (вставить в Pine Editor).txt;type=text/plain" \
+              --form-string "chat_id=$c" --form-string "caption=$CAP" \
+              "https://api.telegram.org/bot${TG_TOKEN}/sendDocument" || echo 000)
+            echo "получатель #$n: HTTP $code"
+            [ "$code" = "200" ] || { bad=$((bad+1)); grep -o '"description":"[^"]*"' resp.json || true; }
+          done
+          [ "$n" -gt 0 ] && [ "$bad" -eq 0 ]
