@@ -2,21 +2,21 @@
 bot.py — живой сигнальный бот стратегии «Токио» → Telegram.
 =============================================================
 Запускается GitHub Actions «дежурством»: каждые 30 секунд круглосуточно (см. bot.yml).
-Логика = индикатор tokyo_strategy.pine / tokyo_backtest.py (CONFIG «как в бэктесте»):
-Токио → перекрытие (5m) → свинг на H1 в окне London с буфером → HTF-фильтры D1
-(BOS 3/4 + синхронный свинг ≤5) → лимитка (тейк 210% / стоп 190% от H2-L2) →
-исполнение / TP / SL / закрытие по свече 23:00.
+Логика = индикатор tokyo_strategy.pine (те же правила и те же настройки по умолчанию):
+Токио → перекрытие (5m) → свинг на H1 в окне London с буфером → HTF-фильтры
+(тренд: EMA или BOS на D1; синхронный свинг на H4 или D1) → лимитка со смещением входа →
+исполнение / TP / SL / закрытие по свече дедлайна.
+Настройки CFG с 09.12.2026 — вариант «почти одни тейки» из перебора настроек (решение автора).
 
-Ведение сделки. По решению автора от 08.12.2026 бот здесь НАМЕРЕННО отличается от индикатора
-tokyo_strategy.pine и tokyo_backtest.py (они считают по часовым свечам и пускают вход до 23:00):
+Ведение сделки (решение автора от 08.12.2026; tokyo_backtest.py считает по-старому):
   • ВХОД — только во время сессии London (CFG["london"]): лимитка, не исполнившаяся до конца
     London, отменяется; свинг, подтверждённый закрытием последней свечи London, сделки
     не даёт (входить уже некогда);
   • СТОП и ТЕЙК считаются только ПОСЛЕ входа, по 5m-свечам по порядку: в самой 5m-свече входа
     засчитывается только стоп (до стопа цена доходит, лишь пройдя вход), тейк — начиная
     со следующей свечи; если в одной 5m-свече задеты и стоп, и тейк — засчитывается стоп;
-  • как в индикаторе: свеча 23:00 на стоп/тейк не проверяется, позиция закрывается
-    по ЗАКРЫТИЮ свечи 23:00 (то есть по цене в 00:00), как метка «ЗАКРЫТО 23:00».
+  • свеча дедлайна (CFG["deadlineHour"]) на стоп/тейк не проверяется, позиция закрывается
+    по ЗАКРЫТИЮ этой часовой свечи (то есть по цене через час после её начала).
 Все времена в логике и в сообщениях берутся из CFG: при сдвиге сессий меняется только CFG.
 
 Каждый запуск заново считает день по закрытым свечам и шлёт в Telegram только НОВЫЕ
@@ -54,18 +54,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = os.path.join(HERE, "state.json")
 H, M5, D1 = 3_600_000, 300_000, 86_400_000
 
-# ---- Настройки стратегии: «как в бэктесте» (tokyo_backtest.py → CONFIG). НЕ МЕНЯТЬ без решения автора. ----
+# ---- Настройки стратегии. НЕ МЕНЯТЬ без решения автора. ----
+# С 09.12.2026 — вариант «почти одни тейки» (выбран автором по итогам перебора настроек).
+# До этого было: Токио 3–10, London 10–15, дедлайн 23, буфер свинга 0.0341, тейк 210 / стоп 190,
+# вход без смещения, тренд BOS D1 3/4, синхронный свинг D1 за 5 дней.
 CFG = {
-    "tokyo": (3, 10), "london": (10, 15), "deadlineHour": 23,   # часы МСК
+    "tokyo": (4, 9), "london": (9, 16), "deadlineHour": 22,     # часы МСК
     # London — окно и перекрытия, и свинга, и ВХОДА: лимитка может исполниться только в эту сессию.
     "breachBufPts": 0.0,                 # буфер перекрытия (пункты)
-    "swingBufPct": 0.0341,               # буфер подтверждения свинга, % от цены
-    "tpPct": 210.0, "slPct": 190.0,      # тейк / стоп, % от размера пивотной свечи (H2-L2)
-    "htfMode": "BOS",                    # HTF-фильтр тренда: "off" | "BOS"
+    "swingBufPct": 0.3,                  # буфер подтверждения свинга, % от цены
+    "entryOffPct": -0.1,                 # смещение входа от H2/L2, % от цены (− = глубже, + = раньше)
+    "tpPct": 50.0, "slPct": 60.0,        # тейк / стоп, % от размера пивотной свечи (H2-L2), от цены ВХОДА
+    "htfMode": "EMA",                    # HTF-фильтр тренда на D1: "off" | "BOS" | "EMA"
+    "htfEmaLen": 20,                     # EMA: период (D1)
     "htfPivotL": 3, "htfPivotR": 4,      # BOS: пивот слева / справа (D1)
-    "htfSwingFilterOn": True,            # синхронный D1-свинг
-    "htfSwingLookback": 5,               # окно давности D1-свинга, дней
+    "htfSwingFilterOn": True,            # синхронный свинг на старшем ТФ
+    "htfSwingTF": "H4",                  # таймфрейм синхронного свинга: "H4" | "D1"
+    "htfSwingLookback": 6,               # окно давности синхронного свинга, в барах этого ТФ
 }
+H4 = 4 * 3_600_000
 
 # ---- Настройки самого бота (на стратегию не влияют) ----
 APPROACH_PCT = 30.0      # «цена подходит к лимитке»: до входа ≤ 30% размера пивотной свечи H2-L2
@@ -329,8 +336,22 @@ def tg_requests(token, chats, st):
     return want, start
 
 
-# ============================ HTF D1 (копия compute_htf из tokyo_backtest.py) ============================
-def compute_htf(daily, cfg):
+# ============================ HTF: тренд D1 (BOS / EMA) и синхронный свинг (D1 / H4) ============================
+def _since(Hh, Lo):
+    """barssince свинга на старшем ТФ: пивот [2], соседи [3] и [1] — как в индикаторе."""
+    n = len(Hh); vbs = [None] * n; hbs = [None] * n; cv = ch = None
+    for d in range(n):
+        isV = d >= 3 and Lo[d - 2] < Lo[d - 3] and Lo[d - 2] < Lo[d - 1]
+        isH = d >= 3 and Hh[d - 2] > Hh[d - 3] and Hh[d - 2] > Hh[d - 1]
+        cv = 0 if isV else (cv + 1 if cv is not None else None)
+        ch = 0 if isH else (ch + 1 if ch is not None else None)
+        vbs[d] = cv; hbs[d] = ch
+    return vbs, hbs
+
+
+def compute_htf(daily, cfg, h4=None):
+    """Значения старшего ТФ, «видимые» с часового графика: всегда по последнему ЗАКРЫТОМУ бару.
+    Ключ-дата — день, В КОТОРОМ значение действует; ключ "h4" — словарь {начало H4-бара: его значения}."""
     n = len(daily); Hh = [d["h"] for d in daily]; Lo = [d["l"] for d in daily]; C = [d["c"] for d in daily]
     L, R = cfg["htfPivotL"], cfg["htfPivotR"]
     def ph(p):
@@ -358,10 +379,25 @@ def compute_htf(daily, cfg):
         cv = 0 if cV(d) else (cv + 1 if cv is not None else None)
         ch = 0 if cH(d) else (ch + 1 if ch is not None else None)
         vbs[d] = cv; hbs[d] = ch
+    # EMA: на баре d сравниваем close[d-1] с ema[d-1] (ema с SMA-затравкой, как ta.ema)
+    en = int(cfg.get("htfEmaLen", 0) or 0); ema_dir = [0] * n
+    if en and n >= en:
+        e = [None] * n; e[en - 1] = sum(C[:en]) / en; a = 2.0 / (en + 1)
+        for i in range(en, n): e[i] = a * C[i] + (1 - a) * e[i - 1]
+        for d in range(1, n):
+            if e[d - 1] is not None: ema_dir[d] = 1 if C[d - 1] > e[d - 1] else -1
     exp = {}
     for d in range(n):
-        exp[utcdate(daily[d]["t"]) + timedelta(days=1)] = {"bos": trends[d], "vbs": vbs[d], "hbs": hbs[d]}
+        exp[utcdate(daily[d]["t"]) + timedelta(days=1)] = {"bos": trends[d], "ema": ema_dir[d], "vbs": vbs[d], "hbs": hbs[d]}
+    if h4:
+        v4, h4s = _since([b["h"] for b in h4], [b["l"] for b in h4])
+        exp["h4"] = {b["t"]: {"vbs": v4[i], "hbs": h4s[i]} for i, b in enumerate(h4)}
     return exp
+
+
+def trend_name(cfg):
+    m = cfg["htfMode"]
+    return f"EMA {cfg['htfEmaLen']}" if m == "EMA" else f"BOS {cfg['htfPivotL']}/{cfg['htfPivotR']}" if m == "BOS" else ""
 
 
 def bos_word(b): return {1: "вверх ⬆️", -1: "вниз ⬇️"}.get(b, "не определён")
@@ -398,7 +434,8 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
                f"🗼 <b>Уровни Токио</b> ({hh(tk_s)}–{hh(tk_e)})\n"
                f"ATH: <b>{px(ATH)}</b>\nATL: <b>{px(ATL)}</b>\n"
                f"Диапазон: {px(ATH - ATL)}\n"
-               f"Тренд D1 (BOS {cfg['htfPivotL']}/{cfg['htfPivotR']}): {bos_word(ex_today.get('bos'))}\n"
+               + (f"Тренд D1 ({trend_name(cfg)}): {bos_word(ex_today.get('ema' if cfg['htfMode'] == 'EMA' else 'bos'))}\n"
+                  if cfg["htfMode"] in ("BOS", "EMA") else "") +
                f"Ищем перекрытие с {hh(ln_s)} до {hh(ln_e)}.", day0_ms + tk_e * H))
 
     # --- 2. Перекрытие: первая 5m-свеча London, пробившая уровень ---
@@ -455,12 +492,15 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
 
         # HTF-фильтры
         ex = htf.get(utcdate(b["t"]))
-        if cfg["htfMode"] == "BOS":
-            bos = ex["bos"] if ex else 0
+        if cfg["htfMode"] in ("BOS", "EMA"):
+            bos = (ex.get("ema" if cfg["htfMode"] == "EMA" else "bos", 0) if ex else 0)
             tOK = (bos == 0) or (vConf and bos == 1) or (hConf and bos == -1)
         else:
             bos = None; tOK = True
+        sw_tf = cfg.get("htfSwingTF", "D1"); sw_unit = "дн." if sw_tf == "D1" else "бар. H4"
         if cfg["htfSwingFilterOn"]:
+            if sw_tf == "H4":                      # последний H4-бар, закрытый к закрытию подтверждающей свечи
+                ex = (htf.get("h4") or {}).get(((b["t"] + H) // H4) * H4 - H4)
             vb = ex["vbs"] if ex else None; hb = ex["hbs"] if ex else None
             sOK = (vConf and vb is not None and vb <= cfg["htfSwingLookback"]) or \
                   (hConf and hb is not None and hb <= cfg["htfSwingLookback"])
@@ -471,11 +511,11 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
         conf_t = f"{hhmm(pv['t'])} (пивот), подтверждён закрытием свечи {hhmm(b['t'])}–{hhmm(b['t'] + H)}"
         if not (tOK and sOK):
             why = []
-            if not tOK: why.append(f"тренд D1 (BOS) {bos_word(bos)} против направления")
+            if not tOK: why.append(f"тренд D1 ({trend_name(cfg)}) {bos_word(bos)} против направления")
             if not sOK:
                 bars = vb if vConf else hb
-                why.append(f"нет синхронного D1-свинга за {cfg['htfSwingLookback']} дн. "
-                           f"(последний: {'нет' if bars is None else str(bars) + ' дн. назад'})")
+                why.append(f"нет синхронного {sw_tf}-свинга за {cfg['htfSwingLookback']} {sw_unit} "
+                           f"(последний: {'нет' if bars is None else str(bars) + ' ' + sw_unit + ' назад'})")
             info["blocked"] = True
             add_final(ev, info, ("blocked",
                                  f"🚫 <b>Свинг {side} отсеян фильтром</b>\n{conf_t}\n"
@@ -493,18 +533,21 @@ def evaluate(h1, m5, htf, now_ms, day0_ms, cfg=CFG, info=None, price=None):
 
         h2, l2 = pv["h"], pv["l"]; rng = h2 - l2
         slD = rng * cfg["slPct"] / 100; tpD = rng * cfg["tpPct"] / 100
+        off = cfg.get("entryOffPct", 0.0)          # смещение входа; стоп и тейк считаются от цены ВХОДА
         if vConf:
-            E = h2; SL = h2 - slD; TP = h2 + tpD
+            E = h2 + h2 * off / 100; SL = E - slD; TP = E + tpD
         else:
-            E = l2; SL = l2 + slD; TP = l2 - tpD
+            E = l2 - l2 * off / 100; SL = E + slD; TP = E - tpD
+        lvl = h2 if vConf else l2
+        off_note = "" if not off else (f"  ({abs(off):g}% {'глубже' if off < 0 else 'раньше'} уровня свинга {px(lvl)})")
         order = {"long": vConf, "E": E, "SL": SL, "TP": TP, "t": t_order, "risk": slD, "rng": rng}
         info["order"] = order
         kind = "BUY LIMIT" if vConf else "SELL LIMIT"
         ev.append(("order",
                    f"📌 <b>СИГНАЛ: {kind}</b> — свинг {side}\n{conf_t}\n\n"
-                   f"Вход (лимит): <b>{px(E)}</b>\n"
-                   f"Стоп: <b>{px(SL)}</b>  (−{px(slD)})\n"
-                   f"Тейк: <b>{px(TP)}</b>  (+{px(tpD)})\n"
+                   f"Вход (лимит): <b>{px(E)}</b>{off_note}\n"
+                   f"Стоп: <b>{px(SL)}</b>  ({px(slD)} от входа)\n"
+                   f"Тейк: <b>{px(TP)}</b>  ({px(tpD)} от входа)\n"
                    f"Размер пивотной свечи H2−L2: {px(rng)}\n"
                    f"Вход — только во время сессии London: лимитка действует до {hh(ln_e)} МСК, "
                    f"не исполнится — отмена.\n"
@@ -707,7 +750,7 @@ def save_state(st):
 
 # ============================ main ============================
 def fetch_day(day0, real_now, proxies, st):
-    """Закрытые свечи дня: H1 03:00–15:00 и 5m 10:00–24:00 (с проверкой полноты)."""
+    """Закрытые свечи дня: H1 от начала Токио до конца London и 5m от начала London до 24:00 (с проверкой полноты)."""
     day0_ms = int(day0.timestamp() * 1000)
     tk_s = CFG["tokyo"][0]; ln_s, ln_e = CFG["london"]
     h1 = closed_series("1h", H, day0_ms + tk_s * H, day0_ms + ln_e * H, real_now, proxies, st)
@@ -748,7 +791,7 @@ def run(st, token, chats, proxies, test, ctx):
         want_status, started = tg_requests(token, chats, st)
     ctx["want_status"] = want_status
     for c in started:
-        tg_send(token, c, f"👋 Бот стратегии Токио на связи.\nСигналы приходят сами ({hh(CFG['london'][0])}–00:00 МСК), "
+        tg_send(token, c, f"👋 Бот стратегии Токио на связи.\nСигналы приходят сами ({hh(CFG['london'][0])}–{hh(CFG['deadlineHour'] + 1)} МСК), "
                              f"а кнопка «{BTN}» внизу покажет, что происходит прямо сейчас.")
 
     sent = st.setdefault("sent", {})
@@ -765,7 +808,7 @@ def run(st, token, chats, proxies, test, ctx):
     status_day = days[-1] if test else today0
     need_status_data = want_status and (test or now.hour >= CFG["tokyo"][0])
     if not days and not want_status:
-        print("До 10:00 МСК, вчерашний день закрыт, кнопку не нажимали — делать нечего.")
+        print(f"До {hh(ln_s)} МСК, вчерашний день закрыт, кнопку не нажимали — делать нечего.")
         return
 
     htf = None
@@ -774,7 +817,11 @@ def run(st, token, chats, proxies, test, ctx):
         daily = [d for d in daily if d["t"] + D1 <= real_now]
         if not daily or daily[-1]["t"] != (real_now // D1) * D1 - D1:
             raise DataError("Binance вернул неполные дневные свечи (нет вчерашней D1)")
-        htf = compute_htf(daily, CFG)
+        h4 = None
+        if CFG["htfSwingFilterOn"] and CFG.get("htfSwingTF") == "H4":
+            h4_end = (real_now // H4) * H4               # начало ещё не закрытого H4-бара
+            h4 = closed_series("4h", H4, h4_end - 200 * H4, h4_end, real_now, proxies, st)
+        htf = compute_htf(daily, CFG, h4)
 
     price = None
     status_info = {}
